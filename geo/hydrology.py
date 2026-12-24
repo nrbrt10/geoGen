@@ -6,16 +6,19 @@ from .models.basins import Basin, BasinPool, PoolState
 from enum import IntEnum
 from numpy.typing import NDArray
 
-class HydrologyTag(IntEnum):
+class DrainageTag(IntEnum):
     INLAND_SINK = -1
-    OCEAN_OUTLET = -2
+    #OCEAN_OUTLET = -2 # To be deprecated
     OCEAN = -3
+
+    def get_tags(self):
+        return [tag for tag in self.values]
 
 def generate_drainage_data(elevations: np.array, adjacency: dict, sea_level: float, base_absorption: float=.4):
 
-    drainage = np.full(len(elevations), HydrologyTag.OCEAN, dtype=np.int32)
-    absorption = np.full(len(elevations), [-1], dtype=np.float64)
-    slopes = np.full(len(elevations), [-1], dtype=np.float32)
+    drainage = np.full(len(elevations), DrainageTag.OCEAN, dtype=np.int32)
+    absorption = np.full(len(elevations), -1, dtype=np.float64)
+    slopes = np.full(len(elevations), -1, dtype=np.float32)
 
     sorted_adjacency = sort_adjacency_graph(adjacency, elevations)
 
@@ -27,11 +30,8 @@ def generate_drainage_data(elevations: np.array, adjacency: dict, sea_level: flo
         slope = 1 if lowest is None else elevation - elevations[lowest]
             
         if lowest is None:
-            drainage[idx] = HydrologyTag.INLAND_SINK
+            drainage[idx] = DrainageTag.INLAND_SINK
             slopes[idx] = 1
-        elif elevations[lowest] <= sea_level:
-            drainage[idx] = HydrologyTag.OCEAN_OUTLET
-            slopes[idx] = slope
         else:
             drainage[idx] = lowest
             slopes[idx] = slope
@@ -40,22 +40,23 @@ def generate_drainage_data(elevations: np.array, adjacency: dict, sea_level: flo
         
     return drainage, absorption, slopes
 
-def invert_drainage_array(drainage_array: np.array):
+def invert_drainage_graph(drainage_graph: np.array):
     inv_drainage = {}
-    for idx, pointer in enumerate(drainage_array):
-        if pointer == -3:
+    for idx, pointer in enumerate(drainage_graph):
+        if pointer == DrainageTag.OCEAN:
             continue
         
-        upstream_idx = np.where(drainage_array == idx)[0].tolist()
+        upstream_idx = np.where(drainage_graph == idx)[0].tolist()
         if len(upstream_idx) > 0:
             inv_drainage[idx] = upstream_idx
             
     return inv_drainage
 
-def label_watersheds(drainage_array: np.array):
-    sinks = [np.int32(idx) for idx, pointer in enumerate(drainage_array) if pointer in [-1, -2]]
-    inverted_drainage_array = invert_drainage_array(drainage_array)
-    watersheds_array = np.full(len(drainage_array), -1, dtype=np.int32)
+def label_watersheds(drainage_graph: np.array):
+    sinks = [np.int32(idx) for idx, pointer in enumerate(drainage_graph)
+             if pointer == DrainageTag.INLAND_SINK or (pointer not in DrainageTag.get_tags() and drainage_graph[pointer] == DrainageTag.OCEAN)]
+    inverted_drainage_graph = invert_drainage_graph(drainage_graph)
+    watersheds_array = np.full(len(drainage_graph), -1, dtype=np.int32)
 
     for sink in sinks:
         stack = [sink]
@@ -64,8 +65,8 @@ def label_watersheds(drainage_array: np.array):
 
             watersheds_array[current] = sink
 
-            if current in inverted_drainage_array:
-                stack.extend(inverted_drainage_array[current])
+            if current in inverted_drainage_graph:
+                stack.extend(inverted_drainage_graph[current])
     
     return watersheds_array
 
@@ -77,17 +78,17 @@ def drainage_dependencies(inverted_drainage_graph: dict) -> dict:
     return dependencies_graph
 
 def compute_flow_volume(
-        drainage_graph: np.array,
-        rainfall_mmy: np.array,
-        absorption: np.array,
-        slopes: np.array,
-        soil_capacity: np.array,
-        areas_km2: np.array,
+        drainage_graph: np.ndarray[int],
+        rainfall_mmy: np.ndarray[float],
+        absorption: np.ndarray[float],
+        slopes: np.ndarray[float],
+        soil_capacity: np.ndarray[float],
+        areas_km2: np.ndarray[float],
         evaporation_rate: NDArray[np.float64] | float=.175,
         ):
 
-    sources = [idx for idx, val in enumerate(drainage_graph) if idx not in drainage_graph and val not in [HydrologyTag.OCEAN]]
-    dependency_count = drainage_dependencies(invert_drainage_array(drainage_graph))
+    sources = [idx for idx, val in enumerate(drainage_graph) if idx not in drainage_graph and val not in [DrainageTag.OCEAN]]
+    dependency_count = drainage_dependencies(invert_drainage_graph(drainage_graph))
     inflows = np.zeros(shape=len(drainage_graph))
     saturation = np.full(len(drainage_graph), -1, dtype=np.float64)
     areas_m2 = areas_km2 * 1e6
@@ -103,7 +104,7 @@ def compute_flow_volume(
     while queue:
         current = queue.popleft()
 
-        if drainage_graph[current] in [-3]:
+        if drainage_graph[current] == DrainageTag.OCEAN:
             continue
 
         if slopes[current] == -1 or absorption[current] == -1:
@@ -114,7 +115,7 @@ def compute_flow_volume(
         runoff = total_load * (1 - evaporation_rate[current]) * (1 - absorption[current])
         drainage_volumes[current] = runoff
 
-        if drainage_graph[current] in [-1, -2]:
+        if drainage_graph[current] in [DrainageTag.INLAND_SINK, DrainageTag.OCEAN_OUTLET]:
             continue
 
         inflows[drainage_graph[current]] += runoff
@@ -150,7 +151,7 @@ def label_basins_kr(elevations: np.array, drainage_graph: np.array, watersheds: 
 
     Inputs:
     elevation data: np.array
-    drainage graph: np.array - uses HydrologyTag enum to tag inland sinks, ocean outlets (systems that drain into the ocean) and sea.
+    drainage graph: np.array - uses DrainageTag enum to tag inland sinks, ocean outlets (systems that drain into the ocean) and sea.
     watershed tags: np.array
     land ajdacency graph: dict[number, List[int]] - adjacency graph for land only nodes.
 
@@ -160,8 +161,8 @@ def label_basins_kr(elevations: np.array, drainage_graph: np.array, watersheds: 
     '''
 
     sorted_land_adjacency = sort_adjacency_graph(land_adjacency_graph, elevations)
-    inland_sinks = np.array([i for i, v in enumerate(drainage_graph) if v == HydrologyTag.INLAND_SINK])
-    drain_to_sea = drainage_graph[watersheds] == HydrologyTag.OCEAN_OUTLET
+    inland_sinks = np.array([i for i, v in enumerate(drainage_graph) if v == DrainageTag.INLAND_SINK])
+    drain_to_sea = drainage_graph[watersheds] == DrainageTag.OCEAN_OUTLET
 
     edges = set()
     for u in sorted_land_adjacency:
@@ -286,7 +287,7 @@ def cascade_throughputs_djs(start: int, value: float, pointer_array: np.array, d
             break
 
         delta[cur] += value
-        if pointer_array[cur] in [HydrologyTag.OCEAN_OUTLET, HydrologyTag.INLAND_SINK]:
+        if pointer_array[cur] in [DrainageTag.OCEAN_OUTLET, DrainageTag.INLAND_SINK]:
             break
         
         cur = pointer_array[cur]
