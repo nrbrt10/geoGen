@@ -1,6 +1,6 @@
 from . import np
 
-def adapt_sv_to_ridge_points(regions) -> dict[tuple, list]:
+def adapt_sv_to_ridge_points(regions) -> np.array:
     ridge_points = {}
     for idx, region in enumerate(regions):
         for i, vertex in enumerate(region):
@@ -12,16 +12,16 @@ def adapt_sv_to_ridge_points(regions) -> dict[tuple, list]:
                 ridge_points[key] = sorted(ridge_points[key])
     return ridge_points
 
-def build_adjacency(points, ridge_points):
-    adjacency = {i: set() for i in range(len(points))}
+def build_adjacency(discrete_units, ridge_points):
+    adjacency = {i: set() for i in range(len(discrete_units))}
     for a, b, in ridge_points:
         adjacency[a].add(b)
         adjacency[b].add(a)
 
     return adjacency
 
-def build_landmass_adjacency(points, ridge_points, continent_labels):
-    adjacency = {i: set() for i in range(len(points))}
+def build_landmass_adjacency(discrete_units, ridge_points, continent_labels):
+    adjacency = {i: set() for i in range(len(discrete_units))}
     for a, b, in ridge_points:
         if continent_labels[a] == continent_labels[b]:
             adjacency[a].add(b)
