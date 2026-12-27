@@ -8,11 +8,23 @@ from numpy.typing import NDArray
 
 class DrainageTag(IntEnum):
     INLAND_SINK = -1
-    #OCEAN_OUTLET = -2 # To be deprecated
+    #OCEAN_OUTLET = -2 To be deprecated
     OCEAN = -3
 
-    def get_tags(self):
-        return [tag for tag in self.values]
+    def get_tags():
+        return [tag.value for tag in DrainageTag]
+
+def get_inland_sinks(drainage: np.ndarray) -> np.ndarray:
+    return np.flatnonzero(drainage == DrainageTag.INLAND_SINK)
+
+def get_ocean_outlets(drainage: np.ndarray) -> np.ndarray:
+    has_target = drainage >= 0                    # excludes all negative tags
+    is_outlet = np.zeros(len(drainage), dtype=bool)
+    is_outlet[has_target] = drainage[drainage[has_target]] == DrainageTag.OCEAN
+    return np.flatnonzero(is_outlet)
+
+def get_all_sinks(drainage: np.ndarray) -> np.ndarray:
+    return np.union1d(get_inland_sinks(drainage), get_ocean_outlets(drainage))
 
 def generate_drainage_data(elevations: np.array, adjacency: dict, sea_level: float, base_absorption: float=.4):
 
@@ -53,8 +65,7 @@ def invert_drainage_graph(drainage_graph: np.array):
     return inv_drainage
 
 def label_watersheds(drainage_graph: np.array):
-    sinks = [np.int32(idx) for idx, pointer in enumerate(drainage_graph)
-             if pointer == DrainageTag.INLAND_SINK or (pointer not in DrainageTag.get_tags() and drainage_graph[pointer] == DrainageTag.OCEAN)]
+    sinks = get_all_sinks(drainage_graph)
     inverted_drainage_graph = invert_drainage_graph(drainage_graph)
     watersheds_array = np.full(len(drainage_graph), -1, dtype=np.int32)
 
@@ -95,6 +106,10 @@ def compute_flow_volume(
     rainfall_m3 = rainfall_mmy / 1000 * areas_m2
     drainage_volumes = np.full(len(drainage_graph), np.nan)
 
+    sinks = get_all_sinks(drainage_graph)
+    is_sink = np.zeros(len(drainage_graph))
+    is_sink[sinks] = True
+
     if isinstance(evaporation_rate, float):
         evaporation_rate = np.full(len(drainage_graph), evaporation_rate)
 
@@ -115,7 +130,7 @@ def compute_flow_volume(
         runoff = total_load * (1 - evaporation_rate[current]) * (1 - absorption[current])
         drainage_volumes[current] = runoff
 
-        if drainage_graph[current] in [DrainageTag.INLAND_SINK, DrainageTag.OCEAN_OUTLET]:
+        if is_sink[current]:
             continue
 
         inflows[drainage_graph[current]] += runoff
@@ -161,13 +176,15 @@ def label_basins_kr(elevations: np.array, drainage_graph: np.array, watersheds: 
     '''
 
     sorted_land_adjacency = sort_adjacency_graph(land_adjacency_graph, elevations)
-    inland_sinks = np.array([i for i, v in enumerate(drainage_graph) if v == DrainageTag.INLAND_SINK])
-    drain_to_sea = drainage_graph[watersheds] == DrainageTag.OCEAN_OUTLET
+    inland_sinks = get_inland_sinks(drainage_graph)
+
+    outlets = np.array(get_ocean_outlets(drainage_graph))
+    drains_to_sea = np.isin(watersheds, outlets)
 
     edges = set()
     for u in sorted_land_adjacency:
         for v in sorted_land_adjacency[u]:
-            if drain_to_sea[u] and drain_to_sea[v]:
+            if drains_to_sea[u] and drains_to_sea[v]:
                 continue
             if u < v:
                 edges.add((max(elevations[u], elevations[v]), min(elevations[u], elevations[v]), u, v))
@@ -192,13 +209,13 @@ def label_basins_kr(elevations: np.array, drainage_graph: np.array, watersheds: 
         if root_u in spilled and root_v in spilled:
             continue
 
-        if drain_to_sea[u] or drain_to_sea[v]:
-            if drain_to_sea[u] and root_v not in spilled:
+        if drains_to_sea[u] or drains_to_sea[v]:
+            if drains_to_sea[u] and root_v not in spilled:
                 sink = root_v
                 member = v
                 spill_at = v
                 spill_to = u
-            elif drain_to_sea[v] and root_u not in spilled:
+            elif drains_to_sea[v] and root_u not in spilled:
                 sink = root_u
                 member = u
                 spill_at = u
@@ -276,9 +293,12 @@ def get_basin_dependencies(basin_data, basin_links):
 
     return hierarchy
 
-def cascade_throughputs_djs(start: int, value: float, pointer_array: np.array, djs_parents: np.array) -> np.array:
+def cascade_throughputs_djs(start: int, value: float, drainage_graph: np.array, djs_parents: np.array) -> np.array:
     '''Returns delta array to sum with throughputs'''
-    delta = np.zeros(len(pointer_array))
+    sinks = get_all_sinks(drainage_graph)
+    is_sink = np.zeros(len(drainage_graph))
+    is_sink[sinks] = True
+    delta = np.zeros(len(drainage_graph))
     cur = start
     while True:
         if djs_parents[cur] != -1:
@@ -287,10 +307,10 @@ def cascade_throughputs_djs(start: int, value: float, pointer_array: np.array, d
             break
 
         delta[cur] += value
-        if pointer_array[cur] in [DrainageTag.OCEAN_OUTLET, DrainageTag.INLAND_SINK]:
+        if is_sink[cur]:
             break
         
-        cur = pointer_array[cur]
+        cur = drainage_graph[cur]
 
     return delta
 
